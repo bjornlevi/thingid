@@ -12,6 +12,14 @@ if [ -d "$REPO_ROOT/.venv/bin" ]; then
   source "$REPO_ROOT/.venv/bin/activate"
 fi
 
+# Load .env (e.g. THINGID_USER_AGENT) if present.
+if [ -f "$REPO_ROOT/.env" ]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "$REPO_ROOT/.env"
+  set +a
+fi
+
 PYTHON=${PYTHON:-python3}
 DB_PATH=${DB_PATH:-"$REPO_ROOT/data/althingi.db"}
 SCHEMA=${SCHEMA:-"$REPO_ROOT/schema_map.json"}

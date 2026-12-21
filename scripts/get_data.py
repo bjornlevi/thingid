@@ -29,7 +29,7 @@ import unicodedata
 from html import unescape
 from html.parser import HTMLParser
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse, parse_qs
@@ -57,6 +57,10 @@ def _norm_tag(tag: str) -> str:
 
 BASE_CURRENT = "https://www.althingi.is/altext/xml/loggjafarthing/yfirstandandi/"
 BASE_ALL = "https://www.althingi.is/altext/xml/loggjafarthing/"
+RAEDULISTI_BY_DAY = "https://www.althingi.is/altext/xml/raedulisti/?dagur={day}"
+# Althingi asks automated clients for a descriptive User-Agent with contact details.
+# Set the THINGID_USER_AGENT environment variable to add yours.
+DEFAULT_USER_AGENT = "thingid-ingest/1.0 (python-requests)"
 
 
 # -----------------------------
@@ -83,7 +87,7 @@ class Fetcher:
     def __init__(self, timeout: int = 30, sleep_s: float = 0.15, cache_dir: Optional[str] = None, max_age_hours: float = 23, force: bool = False):
         self.sess = requests.Session()
         self.sess.headers.update({
-            "User-Agent": "Mozilla/5.0 (compatible; althingi-ingest/1.0)"
+            "User-Agent": os.environ.get("THINGID_USER_AGENT") or DEFAULT_USER_AGENT
         })
         self.timeout = timeout
         self.sleep_s = sleep_s
@@ -101,8 +105,9 @@ class Fetcher:
         safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", url)
         return os.path.join(self.cache_dir, safe)
 
-    def get(self, url: str, retries: int = 4, cache_only: Optional[bool] = None) -> bytes:
-        cache_path = self._cache_path(url)
+    def get(self, url: str, retries: int = 4, cache_only: Optional[bool] = None, cache: bool = True) -> bytes:
+        """Fetch url, reading/writing the on-disk cache unless cache=False."""
+        cache_path = self._cache_path(url) if cache else None
         if cache_only is None:
             cache_only = self.cache_only_default
         if cache_path and not self.force and os.path.exists(cache_path):
@@ -321,6 +326,49 @@ def discover_lthing_and_yfirlit(fetcher: Fetcher, lthing: int) -> Tuple[int, Dic
             urls = _extract_yfirlit(s, BASE_ALL)
             return lthing, urls
     raise RuntimeError(f"Could not find lthing {lthing} in loggjafarthing")
+
+
+def _parse_is_date(value: Optional[str]) -> Optional[date]:
+    try:
+        return datetime.strptime((value or "").strip(), "%d.%m.%Y").date()
+    except ValueError:
+        return None
+
+
+def lthing_date_range(fetcher: Fetcher, lthing: int) -> Tuple[date, date]:
+    """Return (þingsetning, þinglok) for a session; þinglok defaults to today if missing."""
+    root = parse_xml(fetcher.get(BASE_ALL), BASE_ALL)
+    for s in _parse_sessions(root):
+        n = s.attrib.get("númer") or s.attrib.get("numer") or s.attrib.get("nr")
+        if str(n) != str(lthing):
+            continue
+        fields = {strip_ns(c.tag): c.text for c in list(s)}
+        start = _parse_is_date(fields.get("þingsetning"))
+        end = _parse_is_date(fields.get("þinglok")) or date.today()
+        if start is None:
+            break
+        return start, min(end, date.today())
+    raise RuntimeError(f"Could not find þingsetning/þinglok for lthing {lthing}")
+
+
+def fetch_raedulisti_by_day(fetcher: Fetcher, lthing: int, record_path: str) -> List[ET.Element]:
+    """
+    Althingi no longer serves the full raedulisti of past sessions (?lthing=N returns 429),
+    so collect it one sitting day at a time with ?dagur=YYYYMMDD and keep this session's speeches.
+    """
+    start, end = lthing_date_range(fetcher, lthing)
+    records: List[ET.Element] = []
+    day = start
+    while day <= end:
+        url = RAEDULISTI_BY_DAY.format(day=day.strftime("%Y%m%d"))
+        root = parse_xml(fetcher.get(url), url)
+        for rec in iter_records(root, record_path):
+            lt = next((c.text for c in list(rec) if strip_ns(c.tag) == "löggjafarþing"), None)
+            if str(lt or "").strip() == str(lthing):
+                records.append(rec)
+        day += timedelta(days=1)
+    print(f"[ok] ræðulisti: collected {len(records)} speeches for lthing {lthing} from {start} to {end} by day")
+    return records
 
 
 def list_lthing_sessions(fetcher: Fetcher) -> List[Tuple[int, Dict[str, str]]]:
@@ -886,6 +934,20 @@ def member_id_from_url(nanar_url: Optional[str]) -> Optional[int]:
     return None
 
 
+def fetch_speech_word_count(fetcher: "Fetcher", xml_url: str) -> int:
+    """Download one speech (without caching it) and return its word count; 0 on failure."""
+    try:
+        content = fetcher.get(xml_url, cache=False)
+        if xml_url.lower().endswith(".xml") or content.lstrip().startswith(b"<?xml"):
+            speech_text = speech_text_from_xml(parse_xml(content, xml_url))
+        else:
+            speech_text = speech_text_from_html(content)
+    except Exception as e:
+        print(f"[warn] failed to fetch speech xml {xml_url}: {e}")
+        return 0
+    return len(re.findall(r"\w+", speech_text, flags=re.UNICODE)) if speech_text else 0
+
+
 def speech_text_from_xml(detail_xml: ET.Element) -> str:
     text_node = None
     for node in detail_xml.iter():
@@ -941,6 +1003,16 @@ def populate_speeches(
         return 0
     Speech = manual_models.Speech
     Raedulisti = getattr(models_mod, "RaedulistiRaeda")
+    # Speech texts are not cached, so reuse word counts already stored for this session
+    # and only download speeches that are new (or all of them with --force-fetch).
+    known_word_counts: Dict[str, int] = {}
+    if not fetcher.force:
+        known_word_counts = {
+            sid: wc
+            for sid, wc in session.execute(
+                text("SELECT speech_id, word_count FROM speech WHERE lthing=:lt AND word_count > 0"), {"lt": lthing}
+            )
+        }
     # Clear existing rows for this lthing to avoid stale data
     try:
         session.execute(text("DELETE FROM speech WHERE lthing=:lt"), {"lt": lthing})
@@ -966,20 +1038,10 @@ def populate_speeches(
         if key_tuple in seen_speech_ids:
             continue
         seen_speech_ids.add(key_tuple)
-        try:
-            content = fetcher.get(xml_url)
-            detail_root = None
-            speech_text = ""
-            if xml_url.lower().endswith(".xml") or content.lstrip().startswith(b"<?xml"):
-                detail_root = parse_xml(content, xml_url)
-                speech_text = speech_text_from_xml(detail_root)
-            else:
-                speech_text = speech_text_from_html(content)
-        except Exception as e:
-            print(f"[warn] failed to fetch speech xml {xml_url}: {e}")
-            speech_text = ""
-            detail_root = None
-        wc = len(re.findall(r"\w+", speech_text, flags=re.UNICODE)) if speech_text else 0
+        if speech_key in known_word_counts:
+            wc = known_word_counts[speech_key]
+        else:
+            wc = fetch_speech_word_count(fetcher, xml_url)
         start_dt = parse_date(getattr(row, "leaf_raedahofst", None))
         end_dt = parse_date(getattr(row, "leaf_raedulauk", None))
         duration_seconds = None
@@ -1332,9 +1394,12 @@ def main() -> int:
                     raise RuntimeError(f"Model for table '{table}' not found. Re-run check_data.py?")
     
                 # Fetch resource XML
-                xb = fetcher.get(url)
-                root = parse_xml(xb, url)
-                records = iter_records(root, record_path)
+                if table == "raedulisti__raeda" and lthing != current_lthing_now:
+                    records = fetch_raedulisti_by_day(fetcher, lthing, record_path)
+                else:
+                    xb = fetcher.get(url)
+                    root = parse_xml(xb, url)
+                    records = iter_records(root, record_path)
                 if args.max_records is not None:
                     records = records[:args.max_records]
     
