@@ -1400,6 +1400,19 @@ def main() -> int:
                     xb = fetcher.get(url)
                     root = parse_xml(xb, url)
                     records = iter_records(root, record_path)
+                if not records:
+                    # Althingi occasionally answers 200 with an empty list. Don't let that wipe
+                    # existing data, and drop the empty response from the cache so the next run retries.
+                    existing = session.execute(
+                        text(f'SELECT COUNT(*) FROM "{table}" WHERE ingest_lthing=:lt AND ingest_resource=:res'),
+                        {"lt": lthing, "res": name},
+                    ).scalar_one()
+                    cache_path = fetcher._cache_path(url)
+                    if cache_path and os.path.exists(cache_path):
+                        os.remove(cache_path)
+                    if existing:
+                        print(f"[warn] {name}: no records returned for lthing {lthing}; keeping {existing} existing rows")
+                        continue
                 if args.max_records is not None:
                     records = records[:args.max_records]
     
