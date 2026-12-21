@@ -12,16 +12,24 @@ if [ -d "$REPO_ROOT/.venv/bin" ]; then
   source "$REPO_ROOT/.venv/bin/activate"
 fi
 
-# Load .env (e.g. THINGID_USER_AGENT) if present.
-if [ -f "$REPO_ROOT/.env" ]; then
+# Load settings like the web app does: THINGID_ENV_FILE if set, otherwise .env.
+ENV_FILE=${THINGID_ENV_FILE:-"$REPO_ROOT/.env"}
+if [ -f "$ENV_FILE" ]; then
   set -a
-  # shellcheck disable=SC1091
-  source "$REPO_ROOT/.env"
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
   set +a
 fi
 
+# Write to the same database as the web app (THINGID_DB or DATABASE_URL) unless DB_PATH is set.
+db_setting=${THINGID_DB:-${DATABASE_URL:-}}
+case "$db_setting" in
+  sqlite:///*) db_setting=${db_setting#sqlite:///} ;;
+  *://*) echo "Unsupported database URL for get_data: $db_setting" >&2; exit 1 ;;
+esac
+
 PYTHON=${PYTHON:-python3}
-DB_PATH=${DB_PATH:-"$REPO_ROOT/data/althingi.db"}
+DB_PATH=${DB_PATH:-${db_setting:-"$REPO_ROOT/data/althingi.db"}}
 SCHEMA=${SCHEMA:-"$REPO_ROOT/schema_map.json"}
 MODELS_DIR=${MODELS_DIR:-"$REPO_ROOT/app"}
 LOG_DIR=${LOG_DIR:-"$REPO_ROOT/data/logs"}
