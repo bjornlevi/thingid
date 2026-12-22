@@ -37,9 +37,9 @@
     {% endif %}
     <ul class="list large">
         {% for issue in issues %}
-            {% set parties = issue_parties.get(issue.attr_malsnumer, []) %}
-            {% set issue_type = issue_types.get(issue.attr_malsnumer) %}
-            {% set answer_status = issue_answer_status.get(issue.attr_malsnumer) %}
+            {% set parties = issue_parties.get(issue.issue_key, []) %}
+            {% set issue_type = issue_types.get(issue.issue_key) %}
+            {% set answer_status = issue_answer_status.get(issue.issue_key) %}
             <li class="card list-card issue-card"
                 data-parties='{{ parties|tojson }}'
                 data-type='{{ issue_type|default("", true) }}'
@@ -73,7 +73,7 @@
                 </div>
                 <div class="card-body">
                     <details>
-                        {% set docs = docs_by_mal.get(issue.attr_malsnumer, []) %}
+                        {% set docs = docs_by_mal.get(issue.issue_key, []) %}
                         <summary>Þingskjöl ({{ docs|length }})</summary>
                         {% if docs %}
                             <ul class="list">
@@ -118,7 +118,7 @@
                         {% endif %}
                     </details>
 
-                    {% set speeches = speeches_by_mal.get(issue.attr_malsnumer, []) %}
+                    {% set speeches = speeches_by_mal.get(issue.issue_key, []) %}
                     <details>
                         <summary>Ræður ({{ speeches|length }})</summary>
                         {% if speeches %}
@@ -199,7 +199,7 @@
                         {% endif %}
                     </details>
 
-                    {% set votes = votes_by_mal.get(issue.attr_malsnumer, []) %}
+                    {% set votes = votes_by_mal.get(issue.issue_key, []) %}
                     <details>
                         <summary>Atkvæðagreiðslur ({{ votes|length }})</summary>
                         {% if votes %}

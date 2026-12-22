@@ -42,6 +42,11 @@ bp = Blueprint("main", __name__)
 UNKNOWN_PARTY = "Flokkur óþekktur"
 
 
+def _issue_key(malsflokkur: Optional[str], malsnumer: Any) -> Tuple[str, int]:
+    """A-mál and B-mál share numbers; identify an issue by (málsflokkur, málsnúmer). Missing flokkur means A."""
+    return (malsflokkur or "A", int(malsnumer))
+
+
 def _seat_party(seat: Any) -> Optional[str]:
     if seat is None:
         return None
@@ -563,7 +568,8 @@ def _parse_attendance_from_html(html_text: str, abbr_to_member: Dict[str, int]) 
 @bp.route("/")
 def index():
     engine = _get_engine()
-    metrics_by_mal: Dict[int, Any] = {}
+    # A-mál and B-mál are numbered separately, so every per-issue lookup is keyed by (málsflokkur, málsnúmer).
+    metrics_by_mal: Dict[Tuple[str, int], Any] = {}
     with Session(engine) as session:
         lthing = _selected_lthing(session)
         issues = session.execute(
@@ -595,10 +601,10 @@ def index():
             .where(models.AtkvaedagreidslurAtkvaedagreidsla.ingest_lthing == lthing)
         ).scalars().all()
 
-        votes_by_mal: Dict[int, List[Any]] = defaultdict(list)
+        votes_by_mal: Dict[Tuple[str, int], List[Any]] = defaultdict(list)
         for vote in votes:
             if vote.attr_malsnumer is not None:
-                votes_by_mal[int(vote.attr_malsnumer)].append(vote)
+                votes_by_mal[_issue_key(vote.attr_malsflokkur, vote.attr_malsnumer)].append(vote)
         for vlist in votes_by_mal.values():
             vlist.sort(key=lambda v: v.attr_atkvaedagreidslunumer or 0)
 
@@ -628,9 +634,9 @@ def index():
             if doc.attr_skjalsnumer is not None:
                 docs_by_nr[int(doc.attr_skjalsnumer)] = doc
 
-        docs_by_mal: Dict[int, List[Any]] = defaultdict(list)
-        first_doc_date: Dict[int, dt.datetime] = {}
-        first_answer_date: Dict[int, dt.datetime] = {}
+        docs_by_mal: Dict[Tuple[str, int], List[Any]] = defaultdict(list)
+        first_doc_date: Dict[Tuple[str, int], dt.datetime] = {}
+        first_answer_date: Dict[Tuple[str, int], dt.datetime] = {}
         # Pre-fetched issue documents are stored in IssueDocument; join to flutningsmenn via skjalnr
         issue_docs = session.execute(
             select(IssueDocument).where(IssueDocument.lthing == lthing)
@@ -643,12 +649,13 @@ def index():
                         select(manual_models.IssueMetrics).where(manual_models.IssueMetrics.lthing == lthing_val)
                     ).scalars().all():
                         if m.malnr is not None:
-                            metrics_by_mal[int(m.malnr)] = m
+                            # issue_metrics only covers written questions, which are A-mál.
+                            metrics_by_mal[_issue_key("A", m.malnr)] = m
             except Exception:
                 metrics_by_mal = {}
         for d in issue_docs:
             stored = docs_by_nr.get(d.skjalnr or -1)
-            docs_by_mal[d.malnr or -1].append(type("DocProxy", (), {
+            docs_by_mal[_issue_key(d.malflokkur, d.malnr or -1)].append(type("DocProxy", (), {
                 "leaf_skjalategund": d.skjalategund or (f"Skjal {d.skjalnr}" if d.skjalnr else "Skjal"),
                 "leaf_utbyting": d.utbyting,
                 "leaf_athugasemd": getattr(stored, "leaf_athugasemd", None) if stored else None,
@@ -661,7 +668,7 @@ def index():
             # track first doc date and first answer date
             utb_dt = parse_date(d.utbyting)
             if utb_dt and d.malnr is not None:
-                malnr_int = int(d.malnr)
+                malnr_int = _issue_key(d.malflokkur, d.malnr)
                 existing = first_doc_date.get(malnr_int)
                 first_doc_date[malnr_int] = utb_dt if existing is None or utb_dt < existing else existing
                 if d.skjalategund and "svar" in d.skjalategund.lower():
@@ -691,23 +698,24 @@ def index():
 
     cache_dir = _cache_dir()
     speeches_cache: Dict[str, List[Dict[str, Any]]] = {}
-    speeches_by_mal: Dict[int, List[Dict[str, Any]]] = {}
-    parties_by_issue: Dict[int, set] = defaultdict(set)
-    type_by_issue: Dict[int, str] = {}
-    answered_by_issue: Dict[int, str] = {}
+    speeches_by_mal: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
+    parties_by_issue: Dict[Tuple[str, int], set] = defaultdict(set)
+    type_by_issue: Dict[Tuple[str, int], str] = {}
+    answered_by_issue: Dict[Tuple[str, int], str] = {}
     minister_map = _minister_map(session, lthing)
     name_to_id = {name: info["id"] for name, info in minister_map.items()}
     for issue in issues:
-        key = issue.attr_malsnumer
-        if key is None:
+        if issue.attr_malsnumer is None:
             continue
+        key = _issue_key(issue.attr_malsflokkur, issue.attr_malsnumer)
+        issue.issue_key = key
         typ = canonical_issue_type(issue.leaf_malstegund_heiti2 or issue.leaf_malstegund_heiti)
         typ_lower = typ.lower()
-        m = metrics_by_mal.get(int(key))
+        m = metrics_by_mal.get(key)
         if m is not None and getattr(m, "answer_latency", None) is not None:
             issue._answer_latency = int(m.answer_latency)
             if getattr(m, "answer_status", None):
-                answered_by_issue[int(key)] = str(m.answer_status)
+                answered_by_issue[key] = str(m.answer_status)
         else:
             latency_days = None
             is_written_question = (
@@ -716,8 +724,8 @@ def index():
             )
             answer_dt: Optional[dt.date] = None
             if is_written_question:
-                start_dt = first_doc_date.get(int(key))
-                docs_for_issue = docs_by_mal.get(int(key), [])
+                start_dt = first_doc_date.get(key)
+                docs_for_issue = docs_by_mal.get(key, [])
                 question_dt: Optional[dt.date] = None
                 for doc in docs_for_issue:
                     stype = (getattr(doc, "leaf_skjalategund", "") or "").lower()
@@ -737,9 +745,9 @@ def index():
                 if question_dt:
                     end_date = answer_dt or dt.date.today()
                     latency_days = business_days_between(question_dt, end_date)
-                answered_by_issue[int(key)] = "svarað" if answer_dt else "ósvarað"
+                answered_by_issue[key] = "svarað" if answer_dt else "ósvarað"
             issue._answer_latency = latency_days
-        speeches_by_mal[int(key)] = _cached_speeches(
+        speeches_by_mal[key] = _cached_speeches(
             getattr(issue, "leaf_xml", None),
             cache_dir,
             speeches_cache,
@@ -747,24 +755,24 @@ def index():
             name_to_member_id=name_to_id,
         )
         # party attribution via primary flutningsmaður on earliest doc (if available)
-        docs_for_issue = docs_by_mal.get(int(key), [])
+        docs_for_issue = docs_by_mal.get(key, [])
         for doc in docs_for_issue:
             mid = flutningsmenn_primary_id(doc)
             if mid is not None:
                 party_name = party_by_member.get(int(mid))
                 if party_name:
-                    parties_by_issue[int(key)].add(party_name)
+                    parties_by_issue[key].add(party_name)
                 break
         # store type for counting
         if typ:
-            type_by_issue[int(key)] = typ
+            type_by_issue[key] = typ
         # answered_by_issue is set above (metrics or fallback)
 
     # aggregate counts
     party_counts: Dict[str, int] = defaultdict(int)
     type_counts: Dict[str, int] = defaultdict(int)
     answer_counts: Dict[str, int] = defaultdict(int)
-    issue_parties_map: Dict[int, List[str]] = {}
+    issue_parties_map: Dict[Tuple[str, int], List[str]] = {}
     for malnr, parties in parties_by_issue.items():
         for p in parties:
             party_counts[p] += 1
