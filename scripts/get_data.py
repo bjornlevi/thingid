@@ -1685,6 +1685,14 @@ def main() -> int:
                 if name == "þingmálalisti" and manual_models and hasattr(manual_models, "IssueDocument"):
                     issue_documents = []
                     IssueDocModel = manual_models.IssueDocument
+                    # Keep stored documents per mál as a fallback when its detail fetch fails.
+                    doc_cols = ["malflokkur", "skjalnr", "skjalategund", "utbyting", "slod_html", "slod_pdf", "slod_xml"]
+                    previous_issue_docs: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+                    for prev in session.execute(
+                        text(f"SELECT malnr, {', '.join(doc_cols)} FROM issue_documents WHERE lthing=:lt"), {"lt": lthing}
+                    ).mappings():
+                        previous_issue_docs[int(prev["malnr"])].append({c: prev[c] for c in doc_cols})
+                    issue_detail_failures = 0
                     execute_with_retry(session, text('DELETE FROM issue_documents WHERE lthing=:lt'), {"lt": lthing})
                     session.flush()
                     seen_issue_docs: set[Tuple[int, int, Optional[int]]] = set()
@@ -1695,10 +1703,20 @@ def main() -> int:
                             continue
                         try:
                             detail_xml = parse_xml(fetcher.get(detail_url), detail_url)
+                            # Under load Althingi answers 200 with an empty <þingmál>; treat it as a failure.
+                            if not any(strip_ns(c.tag) == "mál" for c in detail_xml):
+                                raise ValueError("empty þingmál response")
                             docs = parse_issue_documents(
                                 detail_xml,
                                 getattr(parent, r["attr_map"].get("málsflokkur"), None) if r.get("attr_map") else None,
                             )
+                        except Exception:
+                            issue_detail_failures += 1
+                            cache_path = fetcher._cache_path(detail_url)
+                            if cache_path and os.path.exists(cache_path):
+                                os.remove(cache_path)
+                            docs = previous_issue_docs.get(int(malnr), [])
+                        try:
                             for d in docs:
                                 skjalnr = d.get("skjalnr")
                                 key = (lthing, int(malnr), skjalnr if skjalnr is None else int(skjalnr))
@@ -1717,7 +1735,10 @@ def main() -> int:
                                     slod_xml=d.get("slod_xml"),
                                 ))
                         except Exception as e:
-                            print(f"[warn] failed to fetch þingskjöl for mál {malnr}: {e}")
+                            print(f"[warn] failed to store þingskjöl for mál {malnr}: {e}")
+                    if issue_detail_failures:
+                        print(f"[warn] þingmálalisti: {issue_detail_failures} þingmál detail fetches failed or were empty; "
+                              "kept previously stored issue_documents where available")
                     if issue_documents:
                         session.add_all(issue_documents)
                         commit_with_retry(session)
