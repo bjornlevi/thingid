@@ -31,7 +31,7 @@ from html.parser import HTMLParser
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse, parse_qs
 from pathlib import Path
 
@@ -105,8 +105,13 @@ class Fetcher:
         safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", url)
         return os.path.join(self.cache_dir, safe)
 
-    def get(self, url: str, retries: int = 4, cache_only: Optional[bool] = None, cache: bool = True) -> bytes:
-        """Fetch url, reading/writing the on-disk cache unless cache=False."""
+    def get(self, url: str, retries: int = 4, cache_only: Optional[bool] = None, cache: bool = True,
+            validate: Optional[Callable[[bytes], bool]] = None) -> bytes:
+        """
+        Fetch url, reading/writing the on-disk cache unless cache=False.
+        If validate is given, responses it rejects are neither returned nor cached: they are retried
+        with backoff like a 429 (Althingi sometimes answers 200 with an empty document when throttling).
+        """
         cache_path = self._cache_path(url) if cache else None
         if cache_only is None:
             cache_only = self.cache_only_default
@@ -114,7 +119,9 @@ class Fetcher:
             age_hours = (datetime.now() - datetime.fromtimestamp(os.path.getmtime(cache_path))).total_seconds() / 3600.0
             if cache_only or age_hours < self.max_age_hours:
                 with open(cache_path, "rb") as f:
-                    return f.read()
+                    cached = f.read()
+                if validate is None or validate(cached):
+                    return cached
 
         last = None
         for i in range(retries):
@@ -143,6 +150,13 @@ class Fetcher:
                 continue
             time.sleep(self.sleep_s)
             content = r.content
+            if validate is not None and not validate(content):
+                last = ValueError(f"empty or invalid response for url: {url}")
+                if i + 1 < retries:
+                    wait = min(5.0 * (2 ** i), self.max_retry_wait_s)
+                    print(f"[warn] empty response from {url}; retrying in {wait:.0f}s ({i + 1}/{retries - 1})")
+                    time.sleep(wait)
+                continue
             if cache_path:
                 with open(cache_path, "wb") as f:
                     f.write(content)
@@ -326,6 +340,17 @@ def discover_lthing_and_yfirlit(fetcher: Fetcher, lthing: int) -> Tuple[int, Dic
             urls = _extract_yfirlit(s, BASE_ALL)
             return lthing, urls
     raise RuntimeError(f"Could not find lthing {lthing} in loggjafarthing")
+
+
+def xml_has_child(tag: str) -> Callable[[bytes], bool]:
+    """Validator for Fetcher.get: the XML root must have a direct child named tag."""
+    def check(content: bytes) -> bool:
+        try:
+            root = ET.fromstring(content)
+        except ET.ParseError:
+            return False
+        return any(strip_ns(c.tag) == tag for c in root)
+    return check
 
 
 def _parse_is_date(value: Optional[str]) -> Optional[date]:
@@ -1486,10 +1511,9 @@ def main() -> int:
                         if detail_url:
                             if detail_url not in detail_cache:
                                 try:
-                                    detail_xml = parse_xml(fetcher.get(detail_url), detail_url)
                                     # Under load Althingi answers 200 with an empty <þingskjal><málalisti/></þingskjal>.
-                                    if not any(strip_ns(c.tag) == "þingskjal" for c in detail_xml):
-                                        raise ValueError("empty þingskjal response")
+                                    content = fetcher.get(detail_url, validate=xml_has_child("þingskjal"))
+                                    detail_xml = parse_xml(content, detail_url)
                                     detail_cache[detail_url] = parse_flutningsmenn(detail_xml)
                                 except Exception:
                                     detail_failures += 1
@@ -1702,10 +1726,9 @@ def main() -> int:
                         if not detail_url or malnr is None:
                             continue
                         try:
-                            detail_xml = parse_xml(fetcher.get(detail_url), detail_url)
-                            # Under load Althingi answers 200 with an empty <þingmál>; treat it as a failure.
-                            if not any(strip_ns(c.tag) == "mál" for c in detail_xml):
-                                raise ValueError("empty þingmál response")
+                            # Under load Althingi answers 200 with an empty <þingmál>.
+                            content = fetcher.get(detail_url, validate=xml_has_child("mál"))
+                            detail_xml = parse_xml(content, detail_url)
                             docs = parse_issue_documents(
                                 detail_xml,
                                 getattr(parent, r["attr_map"].get("málsflokkur"), None) if r.get("attr_map") else None,
