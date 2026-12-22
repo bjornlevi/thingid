@@ -42,6 +42,30 @@ bp = Blueprint("main", __name__)
 UNKNOWN_PARTY = "Flokkur óþekktur"
 
 
+def _question_answer_dates(docs: List[Any]) -> Tuple[Optional[dt.datetime], Optional[dt.datetime]]:
+    """
+    When a written question was asked and first answered, from its documents (objects with
+    leaf_skjalategund, leaf_utbyting, leaf_athugasemd). Shared by the issues and questions pages,
+    and mirrors compute_issue_metrics in scripts/get_data.py, so they agree on answer status.
+    The question date falls back to the issue's earliest document.
+    """
+    question_dt = answer_dt = first_dt = None
+    for doc in docs:
+        stype = (getattr(doc, "leaf_skjalategund", "") or "").lower()
+        utb = parse_date(getattr(doc, "leaf_utbyting", None))
+        if utb and (first_dt is None or utb < first_dt):
+            first_dt = utb
+        is_question_doc = ("fsp" in stype) or ("fyrirspurn" in stype)
+        is_answer_doc = ("svar" in stype) and not is_question_doc
+        if is_question_doc and utb and (question_dt is None or utb < question_dt):
+            question_dt = utb
+        if is_answer_doc:
+            cand_dt = prefer_athugasemd_date(getattr(doc, "leaf_athugasemd", None) or "") or utb
+            if cand_dt and (answer_dt is None or cand_dt < answer_dt):
+                answer_dt = cand_dt
+    return question_dt or first_dt, answer_dt
+
+
 def _issue_key(malsflokkur: Optional[str], malsnumer: Any) -> Tuple[str, int]:
     """A-mál and B-mál share numbers; identify an issue by (málsflokkur, málsnúmer). Missing flokkur means A."""
     return (malsflokkur or "A", int(malsnumer))
@@ -724,24 +748,9 @@ def index():
             )
             answer_dt: Optional[dt.date] = None
             if is_written_question:
-                start_dt = first_doc_date.get(key)
-                docs_for_issue = docs_by_mal.get(key, [])
-                question_dt: Optional[dt.date] = None
-                for doc in docs_for_issue:
-                    stype = (getattr(doc, "leaf_skjalategund", "") or "").lower()
-                    utb = parse_date(getattr(doc, "leaf_utbyting", None))
-                    is_question_doc = ("fsp" in stype) or ("fyrirspurn" in stype)
-                    is_answer_doc = ("svar" in stype) and not is_question_doc
-                    if is_question_doc and utb:
-                        if question_dt is None or utb.date() < question_dt:
-                            question_dt = utb.date()
-                    if is_answer_doc:
-                        attn = getattr(doc, "leaf_athugasemd", None) or ""
-                        cand_dt = prefer_athugasemd_date(attn) or utb
-                        if cand_dt and (answer_dt is None or cand_dt.date() < answer_dt):
-                            answer_dt = cand_dt.date()
-                if question_dt is None and start_dt:
-                    question_dt = start_dt.date()
+                q_dt, a_dt = _question_answer_dates(docs_by_mal.get(key, []))
+                question_dt: Optional[dt.date] = q_dt.date() if q_dt else None
+                answer_dt = a_dt.date() if a_dt else None
                 if question_dt:
                     end_date = answer_dt or dt.date.today()
                     latency_days = business_days_between(question_dt, end_date)
@@ -2290,9 +2299,11 @@ def questions():
         docs_by_mal: Dict[tuple, List[Any]] = defaultdict(list)
         for d in issue_docs:
             stored = docs_by_nr.get(d.skjalnr or -1)
+            # issue_documents comes from the issue's own XML and is newer than þingskjalalisti for
+            # recently distributed documents, so prefer it (as the issues page does).
             proxy = type("DocProxy", (), {
-                "leaf_skjalategund": getattr(stored, "leaf_skjalategund", None),
-                "leaf_utbyting": getattr(stored, "leaf_utbyting", None) or getattr(d, "utbyting", None),
+                "leaf_skjalategund": d.skjalategund or getattr(stored, "leaf_skjalategund", None),
+                "leaf_utbyting": d.utbyting or getattr(stored, "leaf_utbyting", None),
                 "leaf_athugasemd": getattr(stored, "leaf_athugasemd", None),
                 "_flutningsmenn": getattr(stored, "_flutningsmenn", []),
             })
@@ -2332,21 +2343,7 @@ def questions():
             if party:
                 available_parties.add(party)
 
-            question_dt = None
-            answer_dt = None
-            for doc in docs_for_issue:
-                stype = (getattr(doc, "leaf_skjalategund", "") or "").lower()
-                utb = parse_date(getattr(doc, "leaf_utbyting", None))
-                is_question_doc = ("fsp" in stype) or ("fyrirspurn" in stype)
-                is_answer_doc = ("svar" in stype) and not is_question_doc
-                if is_question_doc and utb:
-                    if question_dt is None or utb < question_dt:
-                        question_dt = utb
-                if is_answer_doc:
-                    attn = getattr(doc, "leaf_athugasemd", None) or ""
-                    cand_dt = prefer_athugasemd_date(attn) or utb
-                    if cand_dt and (answer_dt is None or cand_dt < answer_dt):
-                        answer_dt = cand_dt
+            question_dt, answer_dt = _question_answer_dates(docs_for_issue)
             status = ANSWER_STATUS_SVARAD if answer_dt else ANSWER_STATUS_OSVARAD
 
             if not status_filter or status_filter == status:
