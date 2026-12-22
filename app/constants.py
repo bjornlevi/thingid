@@ -9,6 +9,7 @@ from typing import Optional
 
 # Written questions (used for answer status / svartími)
 WRITTEN_QUESTION_LABEL = "fyrirspurn til skrifl. svars"
+ORAL_QUESTION_LABEL = "fyrirspurn til munnl. svars"
 
 # Answer status labels
 ANSWER_STATUS_SVARAD = "svarað"
@@ -42,7 +43,8 @@ def canonical_issue_type(val: Optional[str]) -> str:
         "beiðni um skýrslu": "Beiðni um skýrslu",
         "beiđni um skýrslu": "Beiðni um skýrslu",
         "skýrsla": "Skýrsla",
-        "fyrirspurn": "Fyrirspurn",
+        # heiti2 "fyrirspurn" is a question for oral answer; written ones have "fyrirspurn til skrifl. svars".
+        "fyrirspurn": ORAL_QUESTION_LABEL,
         "óundirbúinn fyrirspurnatími": "óundirbúinn fyrirspurnatími",
         "sérstök umræða": "sérstök umræða",
         "álit": "Álit",
