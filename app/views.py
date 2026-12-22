@@ -39,6 +39,54 @@ from .constants import WRITTEN_QUESTION_LABEL, ANSWER_STATUS_SVARAD, ANSWER_STAT
 bp = Blueprint("main", __name__)
 
 
+UNKNOWN_PARTY = "Flokkur óþekktur"
+
+
+def _seat_party(seat: Any) -> Optional[str]:
+    if seat is None:
+        return None
+    if seat.party_name:
+        return seat.party_name
+    if seat.party_id:
+        return str(seat.party_id)
+    return None
+
+
+def _party_by_member(session: Session, lthing: Optional[int], members: List[Any],
+                     seat_by_member: Dict[int, Any]) -> Dict[int, str]:
+    """
+    Party per member for this session. Althingi returns no þingseta for some members; for them use
+    the seat from the nearest session they sat in, and UNKNOWN_PARTY if they have none at all
+    (never the member's own initials, which used to show up as a party).
+    """
+    party_by_member: Dict[int, str] = {}
+    missing: List[int] = []
+    for m in members:
+        try:
+            mid = int(m.attr_id)
+        except (TypeError, ValueError):
+            continue
+        party = _seat_party(seat_by_member.get(mid))
+        if party:
+            party_by_member[mid] = party
+        else:
+            missing.append(mid)
+    if missing:
+        nearest: Dict[int, Tuple[int, Any]] = {}
+        for seat in session.execute(select(MemberSeat).where(MemberSeat.member_id.in_(missing))).scalars():
+            if not _seat_party(seat):
+                continue
+            distance = abs((seat.lthing or 0) - (lthing or 0))
+            best = nearest.get(int(seat.member_id))
+            if best is None or distance < best[0] or (
+                distance == best[0] and (parse_date(seat.inn) or dt.datetime.min) > (parse_date(best[1].inn) or dt.datetime.min)
+            ):
+                nearest[int(seat.member_id)] = (distance, seat)
+        for mid in missing:
+            party_by_member[mid] = _seat_party(nearest[mid][1]) if mid in nearest else UNKNOWN_PARTY
+    return party_by_member
+
+
 def _selected_lthing(session: Session) -> Optional[int]:
     return request.args.get("lthing", type=int) or current_lthing(session)
 
@@ -638,24 +686,8 @@ def index():
         if existing is None or (existing_dt or dt.datetime.min) < inn_dt:
             seat_by_member[mid] = seat
 
-    party_by_member: Dict[int, str] = {}
-    for m in members:
-        if m.attr_id is None:
-            continue
-        try:
-            mid = int(m.attr_id)
-        except Exception:
-            continue
-        seat = seat_by_member.get(mid)
-        party = None
-        if seat and seat.party_name:
-            party = seat.party_name
-        elif seat and seat.party_id:
-            party = str(seat.party_id)
-        elif m.leaf_skammstofun:
-            party = m.leaf_skammstofun
-        if party:
-            party_by_member[mid] = party
+    with Session(engine) as party_session:
+        party_by_member = _party_by_member(party_session, lthing, members, seat_by_member)
 
     cache_dir = _cache_dir()
     speeches_cache: Dict[str, List[Dict[str, Any]]] = {}
@@ -2208,24 +2240,7 @@ def questions():
             if existing is None or (existing_dt or dt.datetime.min) < inn_dt:
                 seat_by_member[mid] = seat
 
-        party_by_member: Dict[int, str] = {}
-        for m in people:
-            if m.attr_id is None:
-                continue
-            try:
-                mid = int(m.attr_id)
-            except Exception:
-                continue
-            seat = seat_by_member.get(mid)
-            party = None
-            if seat and seat.party_name:
-                party = seat.party_name
-            elif seat and seat.party_id:
-                party = str(seat.party_id)
-            elif m.leaf_skammstofun:
-                party = m.leaf_skammstofun
-            if party:
-                party_by_member[mid] = party
+        party_by_member = _party_by_member(session, lthing, people, seat_by_member)
 
         issues = session.execute(
             select(models.ThingmalalistiMal)
@@ -2285,6 +2300,8 @@ def questions():
         status_counts = {ANSWER_STATUS_SVARAD: 0, ANSWER_STATUS_OSVARAD: 0}
         party_counts: Dict[str, int] = defaultdict(int)
         party_count_all = 0
+        answered_latencies: List[int] = []
+        all_latencies: List[int] = []
         for issue in question_issues:
             if issue.attr_malsnumer is None:
                 continue
@@ -2331,8 +2348,6 @@ def questions():
             if party_filter and party_filter != party:
                 continue
             status_counts[status] += 1
-            if status_filter and status_filter != status:
-                continue
 
             latency = None
             regular_days = None
@@ -2345,8 +2360,15 @@ def questions():
                 delta_days = max((end_dt - question_dt.date()).days, 0)
                 regular_days = to_regular_days(delta_days)
                 latency = business_days_between(question_dt.date(), end_dt)
-            else:
-                latency = None
+            # Average response times follow the party filter but not the status filter,
+            # so "Meðalsvartími (svarað)" still shows when only unanswered questions are listed.
+            if latency is not None:
+                all_latencies.append(to_regular_days(latency))
+                if status == ANSWER_STATUS_SVARAD:
+                    answered_latencies.append(to_regular_days(latency))
+
+            if status_filter and status_filter != status:
+                continue
 
             entries.append({
                 "malnr": issue.attr_malsnumer,
@@ -2365,11 +2387,6 @@ def questions():
         entries.sort(key=lambda e: (e["question_date"] or dt.date.min), reverse=True)
         party_options = sorted(available_parties, key=icelandic_sort_key)
 
-        def to_regular_days(business_days: int) -> int:
-            return int((business_days * 5) // 7)
-
-        answered_latencies = [to_regular_days(e["latency"]) for e in entries if e["status"] == ANSWER_STATUS_SVARAD and e["latency"] is not None]
-        all_latencies = [to_regular_days(e["latency"]) for e in entries if e["latency"] is not None]
         avg_answered = sum(answered_latencies) / len(answered_latencies) if answered_latencies else None
         avg_all = sum(all_latencies) / len(all_latencies) if all_latencies else None
 
