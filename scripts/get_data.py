@@ -1325,7 +1325,7 @@ def main() -> int:
 
     base_cache_dir = Path(args.cache_dir) if args.cache_dir else None
     fetcher = Fetcher(sleep_s=args.sleep, cache_dir=str(base_cache_dir) if base_cache_dir else None, force=args.force_fetch)
-    detail_cache: Dict[str, List[Tuple[int, str]]] = {}
+    detail_cache: Dict[str, Optional[List[Dict[str, Any]]]] = {}
     fetched_at = now_utc_iso()
     current_lthing_now, _ = discover_current_lthing_and_yfirlit(fetcher)
 
@@ -1416,6 +1416,19 @@ def main() -> int:
                 if args.max_records is not None:
                     records = records[:args.max_records]
     
+                # Keep movers already stored, as a fallback when a thingskjal detail fetch fails.
+                previous_flutningsmenn: Dict[str, str] = {}
+                detail_failures = 0
+                if name == "þingskjalalisti":
+                    previous_flutningsmenn = {
+                        str(skjalnr): fm
+                        for skjalnr, fm in session.execute(
+                            text(f'SELECT attr_skjalsnumer, leaf_kalladaftur FROM "{table}" '
+                                 "WHERE ingest_lthing=:lt AND leaf_kalladaftur LIKE '[{%'"),
+                            {"lt": lthing},
+                        )
+                    }
+
                 # Refresh this resource for this session
                 execute_with_retry(session, text(f'DELETE FROM "{table}" WHERE ingest_lthing=:lt AND ingest_resource=:res'),
                                    {"lt": lthing, "res": name})
@@ -1474,12 +1487,21 @@ def main() -> int:
                             if detail_url not in detail_cache:
                                 try:
                                     detail_xml = parse_xml(fetcher.get(detail_url), detail_url)
+                                    # Under load Althingi answers 200 with an empty <þingskjal><málalisti/></þingskjal>.
+                                    if not any(strip_ns(c.tag) == "þingskjal" for c in detail_xml):
+                                        raise ValueError("empty þingskjal response")
                                     detail_cache[detail_url] = parse_flutningsmenn(detail_xml)
                                 except Exception:
-                                    detail_cache[detail_url] = []
-                            fms = detail_cache.get(detail_url) or []
+                                    detail_failures += 1
+                                    cache_path = fetcher._cache_path(detail_url)
+                                    if cache_path and os.path.exists(cache_path):
+                                        os.remove(cache_path)
+                                    detail_cache[detail_url] = None
+                            fms = detail_cache.get(detail_url)
                             if fms:
                                 row["leaf_kalladaftur"] = json.dumps(fms, ensure_ascii=False)
+                            elif fms is None and str(row.get("attr_skjalsnumer")) in previous_flutningsmenn:
+                                row["leaf_kalladaftur"] = previous_flutningsmenn[str(row.get("attr_skjalsnumer"))]
     
                     # Drop duplicates within this batch based on UniqueConstraints (if any)
                     is_duplicate = False
@@ -1656,6 +1678,9 @@ def main() -> int:
                 commit_with_retry(session)
                 inserted = len(records) - skipped_dupes
                 print(f"[ok] {name}: inserted {inserted} rows into {table} ({skipped_dupes} skipped as duplicates)")
+                if detail_failures:
+                    print(f"[warn] {name}: {detail_failures} þingskjal detail fetches failed or were empty; "
+                          "kept previously stored flutningsmenn where available")
                 # If we just processed þingmálalisti, collect issue documents from detail XMLs
                 if name == "þingmálalisti" and manual_models and hasattr(manual_models, "IssueDocument"):
                     issue_documents = []

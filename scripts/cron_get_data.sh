@@ -33,12 +33,14 @@ DB_PATH=${DB_PATH:-${db_setting:-"$REPO_ROOT/data/althingi.db"}}
 SCHEMA=${SCHEMA:-"$REPO_ROOT/schema_map.json"}
 MODELS_DIR=${MODELS_DIR:-"$REPO_ROOT/app"}
 LOG_DIR=${LOG_DIR:-"$REPO_ROOT/data/logs"}
+# Seconds between requests; Althingi throttles (429 or empty 200 responses) at faster rates.
+SLEEP=${SLEEP:-1}
 
 mkdir -p "$(dirname "$DB_PATH")" "$LOG_DIR"
 
 timestamp="$(date -Iseconds)"
 {
   echo "[$timestamp] Running get_data..."
-  "$PYTHON" scripts/get_data.py --db "$DB_PATH" --schema "$SCHEMA" --models-dir "$MODELS_DIR"
+  "$PYTHON" scripts/get_data.py --db "$DB_PATH" --schema "$SCHEMA" --models-dir "$MODELS_DIR" --sleep "$SLEEP"
   echo "[$(date -Iseconds)] get_data finished"
 } >> "$LOG_DIR/get_data.log" 2>&1
