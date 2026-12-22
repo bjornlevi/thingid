@@ -2280,6 +2280,11 @@ def questions():
 
         entries = []
         available_parties: set[str] = set()
+        # Each filter pill shows how many questions it would list: status counts follow the party filter,
+        # party counts follow the status filter.
+        status_counts = {ANSWER_STATUS_SVARAD: 0, ANSWER_STATUS_OSVARAD: 0}
+        party_counts: Dict[str, int] = defaultdict(int)
+        party_count_all = 0
         for issue in question_issues:
             if issue.attr_malsnumer is None:
                 continue
@@ -2319,8 +2324,13 @@ def questions():
                         answer_dt = cand_dt
             status = ANSWER_STATUS_SVARAD if answer_dt else ANSWER_STATUS_OSVARAD
 
+            if not status_filter or status_filter == status:
+                party_count_all += 1
+                if party:
+                    party_counts[party] += 1
             if party_filter and party_filter != party:
                 continue
+            status_counts[status] += 1
             if status_filter and status_filter != status:
                 continue
 
@@ -2370,6 +2380,11 @@ def questions():
         party_options=party_options,
         party_filter=party_filter or "",
         status_filter=status_filter or "",
+        count_answered=status_counts[ANSWER_STATUS_SVARAD],
+        count_unanswered=status_counts[ANSWER_STATUS_OSVARAD],
+        count_total=sum(status_counts.values()),
+        party_counts=party_counts,
+        party_count_all=party_count_all,
         avg_answered=avg_answered,
         avg_all=avg_all,
         error=None if entries else "Engar fyrirspurnir fundust fyrir þetta þing.",

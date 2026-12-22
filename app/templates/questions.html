@@ -21,18 +21,18 @@
                 <div class="filter-group">
                     <span class="muted">Flokkur:</span>
                     <div class="pill-set">
-                        <a class="pill filter-pill{% if not party_filter %} active{% endif %}" href="{{ url_for('main.questions', lthing=current_lthing, status=status_filter or None) }}">Allir</a>
+                        <a class="pill filter-pill{% if not party_filter %} active{% endif %}" href="{{ url_for('main.questions', lthing=current_lthing, status=status_filter or None) }}">Allir ({{ party_count_all }})</a>
                         {% for p in party_options %}
-                            <a class="pill filter-pill{% if party_filter == p %} active{% endif %}" href="{{ url_for('main.questions', lthing=current_lthing, party=p, status=status_filter or None) }}">{{ p }}</a>
+                            <a class="pill filter-pill{% if party_filter == p %} active{% endif %}" href="{{ url_for('main.questions', lthing=current_lthing, party=p, status=status_filter or None) }}">{{ p }} ({{ party_counts.get(p, 0) }})</a>
                         {% endfor %}
                     </div>
                 </div>
                 <div class="filter-group">
                     <span class="muted">Staða:</span>
                     <div class="pill-set">
-                        <a class="pill filter-pill{% if not status_filter %} active{% endif %}" href="{{ url_for('main.questions', lthing=current_lthing, party=party_filter or None) }}">Allar</a>
-                        <a class="pill filter-pill{% if status_filter == 'svarað' %} active{% endif %}" href="{{ url_for('main.questions', lthing=current_lthing, party=party_filter or None, status='svarað') }}">Svarað</a>
-                        <a class="pill filter-pill{% if status_filter == 'ósvarað' %} active{% endif %}" href="{{ url_for('main.questions', lthing=current_lthing, party=party_filter or None, status='ósvarað') }}">Ósvarað</a>
+                        <a class="pill filter-pill{% if not status_filter %} active{% endif %}" href="{{ url_for('main.questions', lthing=current_lthing, party=party_filter or None) }}">Allar ({{ count_total }})</a>
+                        <a class="pill filter-pill{% if status_filter == 'svarað' %} active{% endif %}" href="{{ url_for('main.questions', lthing=current_lthing, party=party_filter or None, status='svarað') }}">Svarað ({{ count_answered }})</a>
+                        <a class="pill filter-pill{% if status_filter == 'ósvarað' %} active{% endif %}" href="{{ url_for('main.questions', lthing=current_lthing, party=party_filter or None, status='ósvarað') }}">Ósvarað ({{ count_unanswered }})</a>
                     </div>
                 </div>
             </form>
@@ -48,6 +48,18 @@
         </div>
         <div class="panel-body">
             <div class="metrics-grid">
+                <div class="metric-card">
+                    <div class="metric-label">Fyrirspurnir alls</div>
+                    <div class="metric-value">{{ count_total }}</div>
+                </div>
+                <div class="metric-card">
+                    <div class="metric-label">Svarað</div>
+                    <div class="metric-value">{{ count_answered }}{% if count_total %} <span class="muted">({{ (100 * count_answered / count_total)|round|int }}%)</span>{% endif %}</div>
+                </div>
+                <div class="metric-card">
+                    <div class="metric-label">Ósvarað</div>
+                    <div class="metric-value">{{ count_unanswered }}{% if count_total %} <span class="muted">({{ (100 * count_unanswered / count_total)|round|int }}%)</span>{% endif %}</div>
+                </div>
                 <div class="metric-card">
                     <div class="metric-label">Meðalsvartími (svarað)</div>
                     <div class="metric-value">{% if avg_answered is not none %}{{ "%.1f"|format(avg_answered) }} dagar{% else %}—{% endif %}</div>
